@@ -31,21 +31,58 @@
          (let [sym (try (z/sexpr first-child) (catch Exception _ nil))]
            (contains? syms sym)))))
 
-(defn ^:private snap!-call?
-  "Check if a zipper location is a snap! function call."
+(defn ^:private first-symbol
+  "The first child of a list or vector, when it is a symbol."
   [loc]
-  (call-to? loc '#{snap! still.core/snap!}))
+  (when (or (z/list? loc) (z/vector? loc))
+    (let [sym (try (some-> loc
+                           z/down
+                           z/sexpr)
+                   (catch Exception _ nil))]
+      (when (symbol? sym) sym))))
 
-(defn ^:private snap-call?
-  "Check if a zipper location is a snap function call."
+(defn ^:private libspec-name
+  "Full namespace name of the libspec vector at loc. A parent list or vector
+  led by a symbol other than quote is a prefix list, as in
+  [still [core :as s]], so its symbol is prepended."
   [loc]
-  (call-to? loc '#{snap still.core/snap}))
+  (when-let [lib (first-symbol loc)]
+    (let [prefix (first-symbol (z/up loc))]
+      (if (and prefix (not= 'quote prefix))
+        (symbol (str prefix "." lib))
+        lib))))
+
+(defn ^:private still-core-libspecs
+  "Option maps of every still.core libspec in the file's ns form or top-level
+  require calls, including those inside reader conditionals and prefix lists."
+  [zloc]
+  (for [form  (take-while some? (iterate z/right zloc))
+        :when (call-to? form '#{ns require})
+        loc   (take-while (complement z/end?) (iterate z/next (z/subzip form)))
+        :when (and (z/vector? loc) (= 'still.core (libspec-name loc)))]
+    (let [opts (try (rest (z/child-sexprs loc)) (catch Exception _ nil))]
+      (into {} (map vec) (partition 2 opts)))))
+
+(defn ^:private call-syms
+  "Symbols that call still.core/<fname> in the file at zloc: bare, fully
+  qualified, qualified with an alias, or a :rename target."
+  [zloc fname]
+  (let [fsym (symbol fname)]
+    (into #{fsym (symbol "still.core" fname)}
+          (mapcat (fn [{:keys [as as-alias rename]}]
+                    (cond-> []
+                      as (conj (symbol (str as) fname))
+                      as-alias (conj (symbol (str as-alias) fname))
+                      (and (map? rename) (symbol? (get rename fsym)))
+                      (conj (get rename fsym)))))
+          (still-core-libspecs zloc))))
 
 (defn ^:private find-snap!-at-line
-  "Find a snap! call at the specified line number.
+  "Find a snap! call at the specified line number. syms are the symbols that
+  name snap! in this file.
 
   Returns the zipper location of the snap! call, or nil if not found."
-  [zloc target-line]
+  [zloc syms target-line]
   (loop [loc zloc]
     (if (z/end? loc)
       nil
@@ -55,7 +92,7 @@
                              :row)]
         (cond
           ;; Found snap! at target line
-          (and (= current-line target-line) (snap!-call? loc)) loc
+          (and (= current-line target-line) (call-to? loc syms)) loc
           ;; Keep searching
           :else (recur (z/next loc)))))))
 
@@ -71,7 +108,7 @@
   (snap! value) => no expected value (1 arg after snap! symbol)
   (snap! value expected) => has expected value (2 args after snap! symbol)"
   [loc]
-  (when (snap!-call? loc) (>= (count-children loc) 3))) ; snap! symbol + value + expected
+  (>= (count-children loc) 3)) ; snap! symbol + value + expected
 
 (defn ^:private value-signature
   "Canonical string of a snap! call's value expression, or nil if it can't be
@@ -99,15 +136,15 @@
     longer bare), then the one whose row is nearest to `line`.
   - no match (value expr that doesn't round-trip, e.g. a fn literal): fall
     back to line lookup."
-  [zloc line value-sig]
+  [zloc syms line value-sig]
   (if (nil? value-sig)
-    (find-snap!-at-line zloc line)
+    (find-snap!-at-line zloc syms line)
     (let [calls   (loop [loc zloc
                          acc []]
                     (if (z/end? loc)
                       acc
                       (recur (z/next loc)
-                             (if (snap!-call? loc)
+                             (if (call-to? loc syms)
                                (conj acc
                                      {:has-expected? (has-expected-value? loc)
                                       :loc           loc
@@ -119,7 +156,7 @@
                                acc))))
           matches (filter #(= value-sig (:sig %)) calls)]
       (case (count matches)
-        0 (find-snap!-at-line zloc line)
+        0 (find-snap!-at-line zloc syms line)
         1 (:loc (first matches))
         (let [bare (remove :has-expected? matches)
               pool (if (seq bare) bare matches)]
@@ -135,18 +172,17 @@
     =>
     (snap! (compute-result) {:result 42})"
   [loc expected-value]
-  (when (snap!-call? loc)
-    (let [;; Move to the function symbol
-          func-loc  (z/down loc)
-          ;; Move to the first argument (the value)
-          value-loc (z/right func-loc)
-          ;; Create a node for the expected value
-          expected-value-node (p/parse-string (serialize/format-value-for-source
-                                               expected-value))]
-      ;; Insert expected value after the value argument
-      (-> value-loc
-          (z/insert-right expected-value-node)
-          z/up))))
+  (let [;; Move to the function symbol
+        func-loc  (z/down loc)
+        ;; Move to the first argument (the value)
+        value-loc (z/right func-loc)
+        ;; Create a node for the expected value
+        expected-value-node (p/parse-string (serialize/format-value-for-source
+                                             expected-value))]
+    ;; Insert expected value after the value argument
+    (-> value-loc
+        (z/insert-right expected-value-node)
+        z/up)))
 
 (defn ^:private replace-expected-value
   "Replace an existing expected value in a snap! call.
@@ -156,20 +192,19 @@
     =>
     (snap! (compute-result) {:result 42})"
   [loc expected-value]
-  (when (snap!-call? loc)
-    (let [;; Move to the function symbol
-          func-loc            (z/down loc)
-          ;; Move to the first argument (the value)
-          value-loc           (z/right func-loc)
-          ;; Move to the second argument (the expected value)
-          expected-loc        (z/right value-loc)
-          ;; Create a node for the new expected value
-          expected-value-node (p/parse-string (serialize/format-value-for-source
-                                               expected-value))]
-      ;; Replace the expected value
-      (-> expected-loc
-          (z/replace expected-value-node)
-          z/up))))
+  (let [;; Move to the function symbol
+        func-loc            (z/down loc)
+        ;; Move to the first argument (the value)
+        value-loc           (z/right func-loc)
+        ;; Move to the second argument (the expected value)
+        expected-loc        (z/right value-loc)
+        ;; Create a node for the new expected value
+        expected-value-node (p/parse-string (serialize/format-value-for-source
+                                             expected-value))]
+    ;; Replace the expected value
+    (-> expected-loc
+        (z/replace expected-value-node)
+        z/up)))
 
 (defn ^:private atomic-spit
   "Write content to path via a temp file in the same directory, moved
@@ -215,7 +250,10 @@
    (add-expected-value! file-path line expected-value nil))
   ([file-path line expected-value value-sig]
    (try (let [zloc     (parse-file file-path)
-              snap-loc (find-snap!-by-value zloc line value-sig)]
+              snap-loc (find-snap!-by-value zloc
+                                            (call-syms zloc "snap!")
+                                            line
+                                            value-sig)]
           (cond
             (nil? snap-loc) {:message (str "No snap! call found at " file-path
                                            ":" line)
@@ -246,7 +284,7 @@
   Useful for resetting a snapshot."
   [file-path line]
   (try (let [zloc     (parse-file file-path)
-             snap-loc (find-snap!-at-line zloc line)]
+             snap-loc (find-snap!-at-line zloc (call-syms zloc "snap!") line)]
          (cond (nil? snap-loc)
                {:message (str "No snap! call found at " file-path ":" line)
                 :status  :not-found}
@@ -280,12 +318,13 @@
   - :value - The value expression (as string)
   - :expected - The expected value expression (if present, as string)"
   [file-path]
-  (try (let [zloc (parse-file file-path)]
+  (try (let [zloc (parse-file file-path)
+             syms (call-syms zloc "snap!")]
          (loop [loc     zloc
                 results []]
            (if (z/end? loc)
              results
-             (if (snap!-call? loc)
+             (if (call-to? loc syms)
                (let [meta         (-> loc
                                       z/node
                                       meta)
@@ -318,32 +357,34 @@
   Throws ex-info if the file cannot be parsed."
   [file-path]
   (try
-    (let [zloc (parse-file file-path)]
+    (let [zloc       (parse-file file-path)
+          snap-syms  (call-syms zloc "snap")
+          snap!-syms (call-syms zloc "snap!")]
       (loop [loc     zloc
              results []]
         (if (z/end? loc)
           results
           (recur (z/next loc)
-                 (cond (snap-call? loc) (let [line (-> loc
-                                                       z/node
-                                                       meta
-                                                       :row)
-                                              k    (try (some-> loc
-                                                                z/down
-                                                                z/right
-                                                                z/sexpr)
-                                                        (catch Exception _
-                                                          nil))]
-                                          (conj results
-                                                (cond-> {:line line
-                                                         :type :snap}
-                                                  (keyword? k) (assoc :key k))))
-                       (snap!-call? loc) (conj results
-                                               {:line (-> loc
-                                                          z/node
-                                                          meta
-                                                          :row)
-                                                :type :snap!})
+                 (cond (call-to? loc snap-syms)
+                       (let [line (-> loc
+                                      z/node
+                                      meta
+                                      :row)
+                             k    (try (some-> loc
+                                               z/down
+                                               z/right
+                                               z/sexpr)
+                                       (catch Exception _ nil))]
+                         (conj results
+                               (cond-> {:line line
+                                        :type :snap}
+                                 (keyword? k) (assoc :key k))))
+                       (call-to? loc snap!-syms) (conj results
+                                                       {:line (-> loc
+                                                                  z/node
+                                                                  meta
+                                                                  :row)
+                                                        :type :snap!})
                        :else results)))))
     (catch Exception e
       (throw (ex-info (str "Failed to parse file: " file-path)

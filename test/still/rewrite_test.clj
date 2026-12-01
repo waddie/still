@@ -233,3 +233,76 @@
                                               (sig '(second-call)))]
           (is (= :updated (:status r1)) "re-run updates first snap!")
           (is (= :updated (:status r2)) "re-run updates second snap!"))))))
+
+(deftest test-aliased-calls
+  (testing "inserts into a snap! call qualified with a still.core alias"
+    (spit tmp-file
+          (str "(ns x (:require [still.core :as still]))\n"
+               "(still/snap! (+ 1 2))\n"))
+    (let [result (rw/add-expected-value! tmp-file 2 3 (sig '(+ 1 2)))]
+      (is (= :inserted (:status result)))
+      (is (str/includes? (slurp tmp-file) "(still/snap! (+ 1 2) 3)"))))
+  (testing "updates an aliased call located by line alone"
+    (spit tmp-file
+          (str "(ns x (:require [still.core :as still]))\n"
+               "(still/snap! (+ 1 2) 99)\n"))
+    (let [result (rw/add-expected-value! tmp-file 2 3)]
+      (is (= :updated (:status result)))
+      (is (str/includes? (slurp tmp-file) "(still/snap! (+ 1 2) 3)"))))
+  (testing "resolves :as-alias and aliases inside reader conditionals"
+    (spit tmp-file
+          (str "(ns x (:require #?(:clj [still.core :as s]"
+               " :cljs [still.core :as-alias t])))\n"
+               "(s/snap! (f))\n" "(t/snap! (g))\n"))
+    (rw/add-expected-value! tmp-file 2 1 (sig '(f)))
+    (rw/add-expected-value! tmp-file 3 2 (sig '(g)))
+    (is (= {"(f)" "1"
+            "(g)" "2"}
+           (expected-by-value tmp-file))))
+  (testing "resolves an alias from a top-level require"
+    (spit tmp-file "(require '[still.core :as s])\n(s/snap! (f))\n")
+    (let [result (rw/add-expected-value! tmp-file 2 1 (sig '(f)))]
+      (is (= :inserted (:status result)))))
+  (testing "resolves :rename targets"
+    (spit tmp-file
+          (str "(ns x (:require [still.core :refer [snap!]"
+               " :rename {snap! s!}]))\n"
+               "(s! (f))\n"))
+    (let [result (rw/add-expected-value! tmp-file 2 1 (sig '(f)))]
+      (is (= :inserted (:status result)))
+      (is (str/includes? (slurp tmp-file) "(s! (f) 1)"))))
+  (testing "resolves aliases and renames inside prefix lists"
+    (spit tmp-file
+          (str "(ns x (:require [still [core :as s]]"
+               " (still [core :refer [snap!] :rename {snap! s!}])))\n"
+               "(s/snap! (f))\n" "(s! (g))\n"))
+    (rw/add-expected-value! tmp-file 2 1 (sig '(f)))
+    (rw/add-expected-value! tmp-file 3 2 (sig '(g)))
+    (is (= {"(f)" "1"
+            "(g)" "2"}
+           (expected-by-value tmp-file))))
+  (testing "resolves a prefix list in a top-level require"
+    (spit tmp-file "(require '[still [core :as s]])\n(s/snap! (f))\n")
+    (let [result (rw/add-expected-value! tmp-file 2 1 (sig '(f)))]
+      (is (= :inserted (:status result)))))
+  (testing "ignores a prefix list for another namespace"
+    (spit tmp-file
+          (str "(ns x (:require [other [core :as s]]))\n" "(s/snap! (f))\n"))
+    (let [result (rw/add-expected-value! tmp-file 2 1 (sig '(f)))]
+      (is (= :not-found (:status result)))))
+  (testing "ignores snap! from other namespaces"
+    (spit tmp-file
+          (str "(ns x (:require [other.lib :as o]))\n" "(o/snap! (f))\n"))
+    (let [result (rw/add-expected-value! tmp-file 2 1 (sig '(f)))]
+      (is (= :not-found (:status result)))))
+  (testing "find-all-snap-calls reports aliased snap and snap! calls"
+    (spit tmp-file
+          (str "(ns x (:require [still.core :as s]))\n"
+               "(s/snap :k {:a 1})\n"
+               "(s/snap! (f))\n"))
+    (is (= [{:key  :k
+             :line 2
+             :type :snap}
+            {:line 3
+             :type :snap!}]
+           (rw/find-all-snap-calls tmp-file)))))
